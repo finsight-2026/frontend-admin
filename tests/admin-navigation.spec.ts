@@ -490,7 +490,7 @@ test('news drafts attach only the validated upload id', async ({ page }) => {
   await page.route('**/api/v1/admin/media/' + id + '/file', (route) => route.fulfill({ contentType: 'image/png', body: png }))
   await page.goto('/admin/news')
   await page.getByRole('button', { name: '새 기사 초안' }).click()
-  await page.getByLabel('한국경제 원문 URL').fill('https://www.hankyung.com/article/100')
+  await page.getByLabel('공식 원문 URL').fill('https://www.hankyung.com/article/100')
   await page.getByLabel('기사 제목').fill('이미지가 있는 기사')
   await page.getByLabel('기사 발행 (KST)').fill('2026-11-11T10:00')
   await page.getByLabel('대상 유형', { exact: true }).click()
@@ -740,13 +740,22 @@ test('audit identifies administrator MFA recovery as a server console action', a
 test('news candidates prefill a draft and leave editorial fields for the operator', async ({ page }, testInfo) => {
   await fixture(page, ['OPERATOR'])
   const candidate = {
-    sourceUrl: 'https://www.hankyung.com/article/930001', title: '가계 지출 점검 기사',
+    sourceUrl: 'https://www.bok.or.kr/portal/bbs/B0000501/view.do?nttId=123', title: '가계대출 동향',
+    source: '한국은행', facts: '공식 발표의 수치 확인 필요',
     articlePublishedAt: '2026-11-11T06:30:14+09:00', collectedAt: '2026-11-11T07:00:00+09:00',
   }
   let created = false
-  await page.route('**/api/v1/admin/news/candidates', (route) => route.fulfill({ json: {
-    items: created ? [] : [candidate], collection: { status: 'COMPLETED', attempts: 1, acceptedCount: 1 },
-  } }))
+  await page.route('**/api/v1/admin/news/candidates', (route) => route.fulfill({
+    headers: { 'X-News-Draft-Suggestions': 'true' },
+    json: { items: created ? [] : [candidate], collection: { status: 'COMPLETED', attempts: 1, acceptedCount: 1 } },
+  }))
+  await page.route('**/api/v1/admin/news/candidates/suggestion', async (route) => {
+    expect(route.request().postDataJSON()).toEqual({ sourceUrl: candidate.sourceUrl })
+    await route.fulfill({ json: {
+      title: '가계대출 쉽게 읽기', summary: '검토할 AI 요약', reason: '대출 상환과 관련 있어요.',
+      action: '원문의 발표를 확인해요.', types: ['DEBT'],
+    } })
+  })
   await page.route('**/api/v1/admin/news', async (route) => {
     created = true
     await route.fulfill({ status: 201, json: {
@@ -759,13 +768,18 @@ test('news candidates prefill a draft and leave editorial fields for the operato
   await expect(page.getByRole('link', { name: candidate.title })).toHaveAttribute('href', candidate.sourceUrl)
   await page.screenshot({ path: testInfo.outputPath('BO-03-news-candidates.png'), animations: 'disabled' })
   await page.getByRole('button', { name: '후보로 초안 작성' }).click()
-  await expect(page.getByLabel('한국경제 원문 URL')).toHaveValue(candidate.sourceUrl)
+  await expect(page.getByLabel('공식 원문 URL')).toHaveValue(candidate.sourceUrl)
   await expect(page.getByLabel('기사 제목')).toHaveValue(candidate.title)
   await expect(page.getByLabel('핵심 요약')).toHaveValue('')
+  await expect(page.getByLabel('한눈에 보기')).toHaveValue(candidate.facts)
   await expect(page.getByLabel('기사 발행 (KST)')).toHaveValue('2026-11-11T06:30')
   expect(created).toBe(false)
-  await page.getByLabel('대상 유형', { exact: true }).click()
-  await page.getByText('부채부담형', { exact: true }).click()
+  await page.getByRole('button', { name: '취소', exact: true }).click()
+  await page.getByRole('button', { name: 'AI 초안 생성' }).click()
+  await expect(page.getByLabel('기사 제목')).toHaveValue('가계대출 쉽게 읽기')
+  await expect(page.getByLabel('핵심 요약')).toHaveValue('검토할 AI 요약')
+  await expect(page.getByLabel('공식 원문 URL')).toHaveValue(candidate.sourceUrl)
+  expect(created).toBe(false)
   await page.getByLabel('핵심 요약').fill('편집한 요약')
   await page.getByLabel('한눈에 보기').fill('편집한 본문')
   await page.getByLabel('관련 이유').fill('지출과 관련이 있어요.')
@@ -903,4 +917,19 @@ test('news edition selects an exact article revision and submits its expected ed
   await page.getByRole('button', { name: '편성 저장' }).scrollIntoViewIfNeeded()
   await page.screenshot({ path: testInfo.outputPath('BO-03-news-edition-version.png'), animations: 'disabled' })
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390)
+})
+
+test('news edition history shows past slots and days without an edition', async ({ page }) => {
+  await fixture(page, ['OPERATOR'])
+  await page.route('**/api/v1/admin/news/edition-history?page=1', route => route.fulfill({ json: [
+    { date: '2026-12-05', preparation: 'EMPTY' },
+    { date: '2026-12-04', preparation: 'SCHEDULED', type: 'DEBT', slot: 1,
+      articleId: targetUser, revision: 1, title: '지난 브리핑', status: 'PUBLISHED' },
+  ] }))
+  await page.goto('/admin/news')
+  await page.getByRole('button', { name: '편성 기록' }).click()
+  const history = page.locator('.ant-card').filter({ has: page.getByText('날짜별 편성 기록', { exact: true }) }).last()
+  await expect(history.getByText('후보 없음')).toBeVisible()
+  await expect(history.getByRole('button', { name: '지난 브리핑' })).toBeVisible()
+  await expect(history.getByRole('button', { name: '다음' })).toBeDisabled()
 })
