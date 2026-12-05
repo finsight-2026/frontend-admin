@@ -1,6 +1,6 @@
 import { useAdminUnsaved } from './adminNavigation'
 import { adminFetch } from './adminFetch'
-import { Alert, Button, Card, Checkbox, Form, Input, Select, Space, Table } from 'antd'
+import { Alert, Button, Card, Checkbox, Form, Input, Select, Space, Table, Typography } from 'antd'
 import { useEffect, useRef, useState, type ChangeEvent } from 'react'
 
 type Fields = {
@@ -19,10 +19,17 @@ type Page = { items: Article[]; total: number; page: number; size: number }
 type EditionSlot = { slot: number; contentId: string; revisionId: number | null }
 type EditionOption = { contentId: string; revisionId: number; title: string; status: string }
 type EditionChoices = { options: EditionOption[]; slots: EditionSlot[]; version: number }
-type Candidate = { sourceUrl: string; title: string; articlePublishedAt: string; collectedAt: string }
+type HistoryRow = { date: string; preparation: string | null; type: keyof typeof types | null; slot: number | null
+  articleId: string | null; revision: number | null; title: string | null; status: string | null }
+const preparationLabels: Record<string, string> = {
+  WAITING: '수집 대기', PREPARING: '편성 중', EMPTY: '후보 없음', SKIPPED: '기존 편성 유지',
+  FAILED: '실패', SCHEDULED: '예약 완료', COMPLETED: '수집 완료', QUEUED: '재시도 대기',
+}
+type Candidate = { sourceUrl: string; title: string; articlePublishedAt: string; collectedAt: string; source: string; facts?: string }
 type CandidateInbox = {
   items: Candidate[]
-  collection?: { status: string; attempts: number; nextRunAt?: string; acceptedCount: number } | null
+  welfareReferences?: { title: string; sourceUrl: string; updatedOn: string }[]
+  collection?: { status: string; attempts: number; nextRunAt?: string; acceptedCount: number; errorCode?: string } | null
 }
 
 const root = '/api/v1/admin/news'
@@ -46,7 +53,7 @@ async function decode<T>(response: Response): Promise<T> {
   if (response.ok) return response.json() as Promise<T>
   const messages: Record<number, string> = {
     401: '다시 로그인해주세요.', 403: '이 작업을 할 권한이 없습니다.',
-    409: '기사 상태가 바뀌었거나 이미 등록된 기사입니다.', 422: '입력값과 기사 편성 조건을 확인해주세요.',
+    409: '기사 상태가 바뀌었거나 이미 등록된 기사입니다.', 422: '입력값과 기사 편성 조건을 확인해주세요.', 429: '요청 한도에 도달했어요. 잠시 후 다시 시도해주세요.',
   }
   throw new Error(messages[response.status] ?? '뉴스 요청을 완료하지 못했습니다.')
 }
@@ -128,7 +135,20 @@ export default function AdminNews({ actorId, operator, supervisor, selection }: 
   const [choices, setChoices] = useState<{ key: string; value: EditionChoices }>()
   const choicesKey = date + '/' + type
   const [editing, setEditing] = useState<'NEW' | 'EDIT' | 'REVISION'>()
+  const [historyPage, setHistoryPage] = useState(0)
+  const [editionHistory, setEditionHistory] = useState<HistoryRow[]>()
+  useEffect(() => {
+    if (!historyPage) return
+    const abort = new AbortController()
+    setEditionHistory(undefined)
+    void adminFetch(root + '/edition-history?page=' + historyPage, { signal: abort.signal })
+      .then(decode<HistoryRow[]>).then(rows => { if (!abort.signal.aborted) setEditionHistory(rows) })
+      .catch(error => { if (!abort.signal.aborted) report(error) })
+    return () => abort.abort()
+  }, [historyPage, refreshCount])
   const [showCandidates, setShowCandidates] = useState(false)
+  const [suggestionsEnabled, setSuggestionsEnabled] = useState(false)
+  const [suggestion, setSuggestion] = useState<Partial<Fields>>()
   const [candidateInbox, setCandidateInbox] = useState<CandidateInbox>()
   const [candidate, setCandidate] = useState<Candidate>()
   const { mark: markUnsaved } = useAdminUnsaved(editing != null)
@@ -180,7 +200,10 @@ export default function AdminNews({ actorId, operator, supervisor, selection }: 
   useEffect(() => {
     if (!showCandidates) return
     const abort = new AbortController()
-    void adminFetch(root + '/candidates', { signal: abort.signal }).then(decode<CandidateInbox>).then((value) => {
+    void adminFetch(root + '/candidates', { signal: abort.signal }).then((response) => {
+      if (!abort.signal.aborted) setSuggestionsEnabled(response.headers.get('X-News-Draft-Suggestions') === 'true')
+      return decode<CandidateInbox>(response)
+    }).then((value) => {
       if (!abort.signal.aborted) setCandidateInbox(value)
     }).catch((failure: unknown) => { if (!abort.signal.aborted) report(failure) })
     return () => abort.abort()
@@ -285,28 +308,72 @@ export default function AdminNews({ actorId, operator, supervisor, selection }: 
         <Space wrap>
           {operator && <Button disabled={busy || uploading || editing != null} onClick={() => {
             setCandidate(undefined)
+            setSuggestion(undefined)
             setEditing('NEW')
           }}>새 기사 초안</Button>}
+          <Button aria-expanded={historyPage > 0} onClick={() => setHistoryPage(historyPage ? 0 : 1)}>편성 기록</Button>
           <Button aria-expanded={showCandidates} onClick={() => setShowCandidates(!showCandidates)}>수집 후보</Button>
           <Button disabled={busy || uploading} loading={loading} onClick={() => { setError(undefined); refresh() }}>새로고침</Button>
         </Space>
-        {showCandidates && <Card size="small" title="한국경제 수집 후보">
+        {historyPage > 0 && <Card size="small" title="날짜별 편성 기록">
+          <Table<HistoryRow> rowKey={r => [r.date, r.type, r.slot].join('/')} pagination={false}
+            loading={!editionHistory && !error} dataSource={editionHistory} size="small" columns={[
+              { title: '편성일 (KST)', dataIndex: 'date' },
+              { title: '편성 결과', render: (_, r) => r.preparation ? preparationLabels[r.preparation] : '수동 편성' },
+              { title: '유형', render: (_, r) => r.type && types[r.type] },
+              { title: '순서', dataIndex: 'slot' },
+              { title: '기사', render: (_, r) => r.articleId && r.revision
+                ? <Button type="link" onClick={() => void run(async () => {
+                  setCurrent(await adminFetch(root + '/' + r.articleId + '?revision=' + r.revision).then(decode<Article>))
+                })}>{r.title}</Button> : r.title },
+              { title: '기사 상태', render: (_, r) => r.status && statuses[r.status] },
+            ]} />
+          <Space><Button disabled={historyPage === 1} onClick={() => setHistoryPage(historyPage - 1)}>이전</Button>
+            <span>{historyPage}쪽</span>
+            <Button disabled={new Set(editionHistory?.map(r => r.date)).size < 20}
+              onClick={() => setHistoryPage(historyPage + 1)}>다음</Button></Space>
+        </Card>}
+        {showCandidates && <Card size="small" title="뉴스·공공자료 수집 후보"
+          extra={(operator || supervisor) && <Button size="small" loading={busy} disabled={editing != null}
+            onClick={() => void run(async () => {
+              setCandidateInbox(await write<CandidateInbox>(root + '/candidates/collect', 'POST', {}))
+            })}>지금 수집</Button>}>
           {candidateInbox?.collection?.status === 'FAILED' && <Alert type="warning" title="오늘 후보를 수집하지 못했어요." />}
           {candidateInbox?.collection?.status === 'QUEUED' && <Alert type="warning" title="수집 재시도 대기 중"
             description={candidateInbox.collection.nextRunAt ? kstTime.format(new Date(candidateInbox.collection.nextRunAt)) : undefined} />}
+          {candidateInbox?.collection?.status === 'COMPLETED' && candidateInbox.collection.errorCode &&
+            <Alert type="warning" title="일부 출처를 가져오지 못했어요." />}
           <Table<Candidate> rowKey="sourceUrl" size="small" dataSource={candidateInbox?.items ?? []}
             loading={!candidateInbox && !error} tableLayout="fixed" pagination={{ pageSize: 10, showSizeChanger: false }}
             locale={{ emptyText: '최근 72시간에 작성할 수 있는 후보가 없어요.' }} columns={[
               { title: '기사 · 발행 (KST)', render: (_, row) => <Space orientation="vertical" size={0}>
                 <a href={row.sourceUrl} target="_blank" rel="noreferrer" style={{ overflowWrap: 'anywhere' }}>{row.title}</a>
+                <Typography.Text type="secondary">{row.source}</Typography.Text>
+                {row.facts && <Typography.Text>{row.facts}</Typography.Text>}
                 <time dateTime={row.articlePublishedAt}>{kstTime.format(new Date(row.articlePublishedAt))}</time>
               </Space> },
-              ...(operator ? [{ title: '작업', width: 122, render: (_: unknown, row: Candidate) => <Button size="small"
-                disabled={busy || uploading || editing != null} onClick={() => {
+              ...(operator ? [{ title: '작업', width: 150, render: (_: unknown, row: Candidate) => <Space orientation="vertical">
+                <Button size="small" disabled={busy || uploading || editing != null} onClick={() => {
                   setCandidate(row)
+                  setSuggestion(undefined)
                   setEditing('NEW')
-                }}>후보로 초안 작성</Button> }] : []),
+                }}>후보로 초안 작성</Button>
+                {suggestionsEnabled && row.facts && <Button size="small" disabled={busy || uploading || editing != null}
+                  onClick={() => void run(async () => {
+                    const result = await write<Partial<Fields>>(root + '/candidates/suggestion', 'POST', { sourceUrl: row.sourceUrl })
+                    setCandidate(row)
+                    setSuggestion(result)
+                    setEditing('NEW')
+                  })}>AI 초안 생성</Button>}
+              </Space> }] : []),
             ]} />
+          {!!candidateInbox?.welfareReferences?.length && <details>
+            <summary>복지로 참고 자료</summary>
+            <ul>{candidateInbox.welfareReferences.map((reference) => <li key={reference.sourceUrl}>
+              <a href={reference.sourceUrl} target="_blank" rel="noreferrer">{reference.title}</a>
+              {' · 자료 수정일 ' + reference.updatedOn}
+            </li>)}</ul>
+          </details>}
         </Card>}
         <Form<Filter> name="news-filter" layout="vertical" onFinish={(values) => {
           setError(undefined); setLoading(true); setFilters(values); setPage(1)
@@ -399,9 +466,10 @@ export default function AdminNews({ actorId, operator, supervisor, selection }: 
               ...current, articlePublishedAt: toKstInput(current.articlePublishedAt),
             } : candidate ? {
               sourceUrl: candidate.sourceUrl, title: candidate.title, articlePublishedAt: toKstInput(candidate.articlePublishedAt),
+              body: candidate.facts, ...suggestion,
             } : undefined} onFinish={(values) => run(() => save(values))}>
           <div className="admin-user-filters">
-            <Form.Item name="sourceUrl" label="한국경제 원문 URL" rules={[{ required: true }]}><Input disabled={editing !== 'NEW'} /></Form.Item>
+            <Form.Item name="sourceUrl" label="공식 원문 URL" rules={[{ required: true }]}><Input disabled={editing !== 'NEW'} /></Form.Item>
             <Form.Item name="title" label="기사 제목" rules={[{ required: true, max: 80 }]}><Input /></Form.Item>
             <Form.Item name="articlePublishedAt" label="기사 발행 (KST)" rules={[{ required: true }]}><Input type="datetime-local" /></Form.Item>
             <Form.Item name="types" label="대상 유형" rules={[{ required: true }]}><Select mode="multiple" options={typeOptions} /></Form.Item>
